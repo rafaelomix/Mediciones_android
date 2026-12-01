@@ -37,6 +37,8 @@ class DistoWifi(private val ctx: Context, private val emitir: (Map<String, Any?>
     var ip: String? = null; private set
     var conectado = false; private set
     private val escuchando = AtomicBoolean(false)
+    private var redMovil: Network? = null
+    private var cbMovil: ConnectivityManager.NetworkCallback? = null
     private var ultimoMp: DoubleArray? = null
 
     private fun log(m: String) = emitir(mapOf("t" to "log", "m" to "[wifi] $m"))
@@ -87,9 +89,47 @@ class DistoWifi(private val ctx: Context, private val emitir: (Map<String, Any?>
         callbackRed = null
     }
 
+    /**
+     * El WiFi del DISTO no tiene internet. Para que la web siga funcionando, todo el tráfico de la app
+     * (la web) va por los datos móviles; las conexiones al DISTO usan explícitamente la red WiFi.
+     */
+    /** ¿La red actual es un WiFi sin internet (como el del DISTO)? */
+    fun wifiSinInternet(): Boolean {
+        val n = cm.activeNetwork ?: return false
+        val c = cm.getNetworkCapabilities(n) ?: return false
+        return c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && !c.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    }
+
+    fun usarDatosMoviles() {
+        if (cbMovil != null) return
+        val pet = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .build()
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                redMovil = network
+                cm.bindProcessToNetwork(network)
+                log("internet de la web por datos móviles")
+            }
+            override fun onLost(network: Network) {
+                if (network == redMovil) { cm.bindProcessToNetwork(null); redMovil = null; log("datos móviles perdidos") }
+            }
+        }
+        cbMovil = cb
+        try { cm.requestNetwork(pet, cb) } catch (e: Exception) { cbMovil = null; log("no se pudieron usar los datos móviles: ${e.message}") }
+    }
+
+    private fun soltarDatosMoviles() {
+        cm.bindProcessToNetwork(null)
+        cbMovil?.let { try { cm.unregisterNetworkCallback(it) } catch (_: Exception) { } }
+        cbMovil = null; redMovil = null
+    }
+
     fun desconectar() {
         escuchando.set(false)
         conectado = false
+        soltarDatosMoviles()
         soltarRed()
         red = null
         estado("off")
@@ -136,6 +176,9 @@ class DistoWifi(private val ctx: Context, private val emitir: (Map<String, Any?>
         ip = host; conectado = true
         prefs.edit().putString("ip_disto", host).apply()
         log("DISTO encontrado en $host:$PUERTO")
+        // si el WiFi del DISTO no da internet, la web pasa a usar los datos móviles
+        val cap = red?.let { cm.getNetworkCapabilities(it) }
+        if (cap == null || !cap.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) usarDatosMoviles()
         estado("on")
     }
 

@@ -83,7 +83,12 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
-        if (savedInstanceState != null) web.restoreState(savedInstanceState) else web.loadUrl(urlWeb())
+        if (savedInstanceState != null) web.restoreState(savedInstanceState)
+        else if (wifi.wifiSinInternet()) {
+            // ya estamos en el WiFi del DISTO: la web irá por datos móviles
+            wifi.usarDatosMoviles()
+            web.postDelayed({ web.loadUrl(urlWeb()) }, 2500)
+        } else web.loadUrl(urlWeb())
     }
 
     override fun onSaveInstanceState(outState: Bundle) { super.onSaveInstanceState(outState); web.saveState(outState) }
