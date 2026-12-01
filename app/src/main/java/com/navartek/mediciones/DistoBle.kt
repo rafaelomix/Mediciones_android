@@ -127,16 +127,27 @@ class DistoBle(private val ctx: Context, private val emitir: (Map<String, Any?>)
     }
 
     // ---------------- Cola de operaciones GATT (de una en una) ----------------
-    private fun encolar(op: () -> Unit) { main.post { cola.addLast(op); if (!ocupado) siguiente() } }
-    private fun siguiente() {
+    // Solo una operación a la vez: Android rechaza una escritura si hay otra en curso.
+    private var turno = 0
+    private fun encolar(op: () -> Unit) {
         main.post {
-            val op = cola.removeFirstOrNull()
-            if (op == null) { ocupado = false } else { ocupado = true; op() }
+            cola.addLast(op)
+            if (!ocupado) { ocupado = true; ejecutar() }
         }
+    }
+    private fun siguiente() { main.post { ejecutar() } }
+    private fun ejecutar() {
+        val op = cola.removeFirstOrNull()
+        if (op == null) { ocupado = false; return }
+        val mio = ++turno
+        op()
+        // por si el DISTO no contesta: seguir a los 2,5 s
+        main.postDelayed({ if (turno == mio && ocupado) { log("sin respuesta, sigo"); ejecutar() } }, 2500)
     }
 
     private fun activarAvisos(g: BluetoothGatt, c: BluetoothGattCharacteristic) {
         val corto = c.uuid.toString().substring(4, 8)
+        log("activando avisos $corto")
         if (!g.setCharacteristicNotification(c, true)) { log("no se pudo avisar $corto"); siguiente(); return }
         val d = c.getDescriptor(CCCD) ?: run { siguiente(); return }
         val valor = if (c.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE != 0)
@@ -186,7 +197,8 @@ class DistoBle(private val ctx: Context, private val emitir: (Map<String, Any?>)
                 emitir(mapOf("t" to "error", "m" to "Este aparato no tiene el servicio de Leica DISTO"))
                 desconectar(); return
             }
-            for (c in s.characteristics) {
+            val ordenados = s.characteristics.sortedBy { if (it.uuid.toString().startsWith("3ab10101")) 0 else 1 }
+            for (c in ordenados) {
                 val p = c.properties
                 val corto = c.uuid.toString().substring(4, 8)
                 val n = p and BluetoothGattCharacteristic.PROPERTY_NOTIFY != 0
@@ -200,12 +212,14 @@ class DistoBle(private val ctx: Context, private val emitir: (Map<String, Any?>)
                 conectado = true
                 reintentos = 0
                 estado("on")
+                log("listo: mide con el DISTO")
                 siguiente()
             }
         }
 
         override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) {
-            if (status != BluetoothGatt.GATT_SUCCESS) log("descriptor ${d.characteristic.uuid.toString().substring(4, 8)} estado $status")
+            val corto = d.characteristic.uuid.toString().substring(4, 8)
+            log(if (status == BluetoothGatt.GATT_SUCCESS) "avisos activos $corto" else "avisos $corto ERROR $status")
             siguiente()
         }
 
