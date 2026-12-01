@@ -45,6 +45,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var web: WebView
     private lateinit var disto: DistoBle
+    private lateinit var wifi: DistoWifi
     private val prefs by lazy { getSharedPreferences("mediciones", Context.MODE_PRIVATE) }
 
     private var callbackArchivos: ValueCallback<Array<Uri>>? = null
@@ -59,6 +60,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(web)
 
         disto = DistoBle(this) { evento -> enviarAWeb(evento) }
+        wifi = DistoWifi(this) { evento -> enviarAWeb(evento) }
 
         with(web.settings) {
             javaScriptEnabled = true
@@ -85,7 +87,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) { super.onSaveInstanceState(outState); web.saveState(outState) }
-    override fun onDestroy() { disto.desconectar(); web.destroy(); super.onDestroy() }
+    override fun onDestroy() { disto.desconectar(); wifi.desconectar(); web.destroy(); super.onDestroy() }
 
     private fun urlWeb(): String = prefs.getString("url", null) ?: BuildConfig.URL_WEB
 
@@ -117,6 +119,15 @@ class MainActivity : AppCompatActivity() {
     private fun permisosBt(): Array<String> =
         if (Build.VERSION.SDK_INT >= 31) arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
         else arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+
+    private fun permisosWifi(): Array<String> =
+        if (Build.VERSION.SDK_INT >= 33) arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES)
+        else arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+
+    private fun conPermisosWifi(accion: () -> Unit) {
+        val faltan = permisosWifi().filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
+        if (faltan.isEmpty()) accion() else { accionTrasPermisos = accion; pedirPermisos.launch(faltan.toTypedArray()) }
+    }
 
     private fun conPermisos(accion: () -> Unit) {
         val faltan = permisosBt().filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
@@ -170,8 +181,22 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface fun disponible(): Boolean = true
         @JavascriptInterface fun conectar() { runOnUiThread { conPermisos { elegirDisto() } } }
         @JavascriptInterface fun desconectar() { runOnUiThread { disto.desconectar() } }
-        @JavascriptInterface fun medir(): Boolean = disto.medir()
-        @JavascriptInterface fun conectado(): Boolean = disto.conectado
+        @JavascriptInterface fun medir(): Boolean = if (wifi.conectado) { wifi.medir(); true } else disto.medir()
+        @JavascriptInterface fun conectado(): Boolean = disto.conectado || wifi.conectado
+
+        // ---- WiFi (S910) ----
+        @JavascriptInterface fun wifiDisponible(): Boolean = true
+        /** modo "actual": el móvil ya está en el WiFi del DISTO. modo "elegir": Android muestra la lista de redes. */
+        @JavascriptInterface fun wifiConectar(modo: String, clave: String, nombre: String) {
+            runOnUiThread {
+                if (disto.conectado) disto.desconectar()
+                if (modo == "elegir") conPermisosWifi { wifi.conectarEligiendoRed(nombre, clave.ifEmpty { null }) } else wifi.conectarRedActual()
+            }
+        }
+        @JavascriptInterface fun wifiDesconectar() { runOnUiThread { wifi.desconectar() } }
+        @JavascriptInterface fun wifiEscuchar(si: Boolean) { wifi.escuchar(si) }
+        @JavascriptInterface fun wifiComando(cmd: String) { wifi.comando(cmd) }
+        @JavascriptInterface fun wifiConectado(): Boolean = wifi.conectado
     }
 
     inner class PuenteApp {
@@ -316,6 +341,7 @@ class MainActivity : AppCompatActivity() {
         override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
             // Al recargar la web, se le recuerda si el DISTO sigue conectado
             if (disto.conectado) view.postDelayed({ enviarAWeb(mapOf("t" to "estado", "e" to "on", "nombre" to (disto.dispositivo?.name ?: "DISTO"))) }, 1500)
+            if (wifi.conectado) view.postDelayed({ enviarAWeb(mapOf("t" to "estado", "e" to "on", "via" to "wifi", "nombre" to "DISTO S910 (WiFi)")) }, 1500)
         }
     }
 
