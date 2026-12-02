@@ -50,6 +50,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var web: WebView
     private lateinit var disto: DistoBle
     private lateinit var wifi: DistoWifi
+    private lateinit var voz: Voz
     private val prefs by lazy { getSharedPreferences("mediciones", Context.MODE_PRIVATE) }
 
     private val hiloRed = Executors.newFixedThreadPool(3)
@@ -66,6 +67,7 @@ class MainActivity : AppCompatActivity() {
 
         disto = DistoBle(this) { evento -> enviarAWeb(evento) }
         wifi = DistoWifi(this) { evento -> enviarAWeb(evento) }
+        voz = Voz(this, { runOnUiThread { medirAhora("voz") } }) { evento -> enviarAWeb(evento) }
 
         with(web.settings) {
             javaScriptEnabled = true
@@ -99,17 +101,23 @@ class MainActivity : AppCompatActivity() {
     /** Botón de bajar volumen = Medir (solo con el DISTO conectado). */
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN && (wifi.conectado || disto.conectado)) {
-            if (event?.repeatCount == 0) {
-                if (wifi.conectado) wifi.medir() else disto.medir()
-                enviarAWeb(mapOf("t" to "log", "m" to "botón de volumen: medir"))
-            }
+            if (event?.repeatCount == 0) medirAhora("botón de volumen")
             return true
         }
         return super.onKeyDown(keyCode, event)
     }
 
     override fun onSaveInstanceState(outState: Bundle) { super.onSaveInstanceState(outState); web.saveState(outState) }
-    override fun onDestroy() { disto.desconectar(); wifi.desconectar(); web.destroy(); super.onDestroy() }
+    override fun onDestroy() { voz.activar(false); disto.desconectar(); wifi.desconectar(); web.destroy(); super.onDestroy() }
+    override fun onPause() { super.onPause(); if (voz.estaActiva) voz.pausar() }
+    override fun onResume() { super.onResume(); if (voz.estaActiva) voz.reanudar() }
+
+    /** Dispara una medida por WiFi o Bluetooth (botón de volumen, voz). */
+    private fun medirAhora(origen: String) {
+        if (!(wifi.conectado || disto.conectado)) { enviarAWeb(mapOf("t" to "error", "m" to "Conecta primero el DISTO")); return }
+        if (wifi.conectado) wifi.medir() else disto.medir()
+        enviarAWeb(mapOf("t" to "log", "m" to "$origen: medir"))
+    }
 
     private fun urlWeb(): String = prefs.getString("url", null) ?: BuildConfig.URL_WEB
 
@@ -129,7 +137,7 @@ class MainActivity : AppCompatActivity() {
     private val pedirPermisos = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { r ->
         if (r.values.all { it }) accionTrasPermisos?.invoke()
         else {
-            Toast.makeText(this, "Sin permiso de Bluetooth no se puede conectar el DISTO", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Sin ese permiso no se puede continuar", Toast.LENGTH_LONG).show()
             enviarAWeb(mapOf("t" to "cancelado"))
         }
         accionTrasPermisos = null
@@ -242,6 +250,17 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface fun cambiarServidor() { runOnUiThread { dialogoServidor() } }
+
+        // ---- Voz ----
+        @JavascriptInterface fun vozDisponible(): Boolean = voz.disponible()
+        @JavascriptInterface fun vozActivar(si: Boolean) {
+            runOnUiThread {
+                if (!si) { voz.activar(false); return@runOnUiThread }
+                val permiso = Manifest.permission.RECORD_AUDIO
+                if (ContextCompat.checkSelfPermission(this@MainActivity, permiso) == PackageManager.PERMISSION_GRANTED) voz.activar(true)
+                else { accionTrasPermisos = { voz.activar(true) }; pedirPermisos.launch(arrayOf(permiso)) }
+            }
+        }
 
         /**
          * Petición al servidor hecha por la app (no por la web), saliendo por los datos móviles.
