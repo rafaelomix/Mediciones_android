@@ -101,6 +101,17 @@ class DistoWifi(private val ctx: Context, private val emitir: (Map<String, Any?>
         return c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && !c.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
     }
 
+    /** Red para salir a internet mientras se está en el WiFi del DISTO (datos móviles), o null. */
+    fun redInternet(): Network? {
+        redMovil?.let { return it }
+        // buscar cualquier red con internet comprobado que no sea el WiFi del DISTO
+        @Suppress("DEPRECATION")
+        return cm.allNetworks.firstOrNull { n ->
+            val c = cm.getNetworkCapabilities(n)
+            n != red && c != null && c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) && c.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        }
+    }
+
     fun usarDatosMoviles() {
         if (cbMovil != null) return
         val pet = NetworkRequest.Builder()

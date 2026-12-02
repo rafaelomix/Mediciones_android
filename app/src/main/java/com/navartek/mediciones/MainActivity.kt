@@ -40,6 +40,9 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import org.json.JSONObject
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.Executors
 
 @SuppressLint("MissingPermission")
 class MainActivity : AppCompatActivity() {
@@ -49,6 +52,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var wifi: DistoWifi
     private val prefs by lazy { getSharedPreferences("mediciones", Context.MODE_PRIVATE) }
 
+    private val hiloRed = Executors.newFixedThreadPool(3)
     private var callbackArchivos: ValueCallback<Array<Uri>>? = null
     private var uriFotoCamara: Uri? = null
     private var accionTrasPermisos: (() -> Unit)? = null
@@ -238,6 +242,37 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface fun cambiarServidor() { runOnUiThread { dialogoServidor() } }
+
+        /**
+         * Petición al servidor hecha por la app (no por la web), saliendo por los datos móviles.
+         * La usa la web mientras el móvil está en el WiFi del DISTO, que no tiene internet.
+         */
+        @JavascriptInterface fun peticion(id: String, url: String, metodo: String, token: String, cuerpo: String) {
+            hiloRed.execute {
+                var codigo = 0
+                var texto = ""
+                try {
+                    val red = wifi.redInternet()
+                    val u = URL(url)
+                    val c = ((red?.openConnection(u)) ?: u.openConnection()) as HttpURLConnection
+                    c.connectTimeout = 15000; c.readTimeout = 30000
+                    c.requestMethod = metodo
+                    c.setRequestProperty("X-Token", token)
+                    if (cuerpo.isNotEmpty()) {
+                        c.doOutput = true
+                        c.setRequestProperty("Content-Type", "application/json")
+                        c.outputStream.use { it.write(cuerpo.toByteArray(Charsets.UTF_8)) }
+                    }
+                    codigo = c.responseCode
+                    texto = (if (codigo < 400) c.inputStream else c.errorStream)?.bufferedReader()?.use { it.readText() } ?: ""
+                    c.disconnect()
+                } catch (e: Exception) {
+                    codigo = 0; texto = e.message ?: "error de red"
+                }
+                val js = "window.__respNativa && window.__respNativa(${JSONObject.quote(id)}, $codigo, ${JSONObject.quote(texto)})"
+                runOnUiThread { web.evaluateJavascript(js, null) }
+            }
+        }
     }
 
     // ---------------- Guardar archivos (DXF, ZIP, CSV, JPG) ----------------
