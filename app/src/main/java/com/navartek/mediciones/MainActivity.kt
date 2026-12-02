@@ -18,6 +18,7 @@ import android.print.PrintAttributes
 import android.print.PrintManager
 import android.provider.MediaStore
 import android.util.Base64
+import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
 import android.webkit.JavascriptInterface
@@ -89,6 +90,18 @@ class MainActivity : AppCompatActivity() {
             wifi.usarDatosMoviles()
             web.postDelayed({ web.loadUrl(urlWeb()) }, 2500)
         } else web.loadUrl(urlWeb())
+    }
+
+    /** Botón de bajar volumen = Medir (solo con el DISTO conectado). */
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN && (wifi.conectado || disto.conectado)) {
+            if (event?.repeatCount == 0) {
+                if (wifi.conectado) wifi.medir() else disto.medir()
+                enviarAWeb(mapOf("t" to "log", "m" to "botón de volumen: medir"))
+            }
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
     }
 
     override fun onSaveInstanceState(outState: Bundle) { super.onSaveInstanceState(outState); web.saveState(outState) }

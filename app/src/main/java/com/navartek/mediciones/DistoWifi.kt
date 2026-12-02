@@ -8,7 +8,6 @@ import android.net.NetworkRequest
 import android.net.wifi.WifiNetworkSpecifier
 import android.os.Build
 import android.os.PatternMatcher
-import java.io.InputStream
 import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -49,7 +48,9 @@ class DistoWifi(private val ctx: Context, private val emitir: (Map<String, Any?>
     fun conectarRedActual() {
         estado("busy")
         @Suppress("DEPRECATION")
-        val wifi = cm.allNetworks.firstOrNull { cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true }
+        val wifis = cm.allNetworks.filter { cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true }
+        // el del DISTO no tiene internet: se prefiere ese
+        val wifi = wifis.firstOrNull { cm.getNetworkCapabilities(it)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == false } ?: wifis.firstOrNull()
         if (wifi == null) {
             emitir(mapOf("t" to "error", "m" to "El móvil no está conectado a ningún WiFi. Conéctalo al WiFi del DISTO en Ajustes, o usa 'Elegir red del DISTO'."))
             estado("off"); return
@@ -129,6 +130,7 @@ class DistoWifi(private val ctx: Context, private val emitir: (Map<String, Any?>
     fun desconectar() {
         escuchando.set(false)
         conectado = false
+        hilo.execute { cerrarSocket() }
         soltarDatosMoviles()
         soltarRed()
         red = null
@@ -182,109 +184,110 @@ class DistoWifi(private val ctx: Context, private val emitir: (Map<String, Any?>
         estado("on")
     }
 
-    // ---------------- Comandos ----------------
-    private fun leerRespuesta(inp: InputStream, s: Socket, esperaMs: Int): String {
-        s.soTimeout = esperaMs
-        val sb = StringBuilder()
-        val buf = ByteArray(4096)
-        try {
-            while (true) {
-                val n = inp.read(buf)
-                if (n <= 0) break
-                sb.append(String(buf, 0, n, Charsets.ISO_8859_1))
-                // tras recibir algo, esperar un poco más por si llega el resto
-                if (sb.contains('\r') || sb.contains('\n')) { s.soTimeout = 250 }
-            }
-        } catch (_: SocketTimeoutException) { }
-        return sb.toString()
-    }
+    // ---------------- Órdenes (una sola conexión TCP abierta) ----------------
+    // El DISTO contesta "orden: clave:valor clave:valor ..." terminado en \r.
+    // Códigos (como Leica GSI): 21 = ángulo horizontal (rad), 22 = ángulo vertical desde el cénit (rad),
+    // 31 = distancia inclinada (m). Error: "orden: @Exxx".
+    private var sock: Socket? = null
 
-    /** Abre una conexión, manda los comandos en orden y devuelve las respuestas. */
-    private fun sesion(comandos: List<Pair<String, Int>>): List<String> {
+    private fun abrir(): Socket {
+        sock?.let { if (it.isConnected && !it.isClosed) return it }
         val n = red ?: throw IllegalStateException("sin red")
         val host = ip ?: throw IllegalStateException("sin DISTO")
-        n.socketFactory.createSocket().use { s ->
-            s.connect(InetSocketAddress(host, PUERTO), 3000)
-            val out = s.getOutputStream(); val inp = s.getInputStream()
-            return comandos.map { (cmd, espera) ->
-                out.write((cmd + "\r").toByteArray(Charsets.ISO_8859_1)); out.flush()
-                val r = leerRespuesta(inp, s, espera)
-                log("$cmd -> ${r.trim().replace("\r", " | ").replace("\n", " ")}")
-                r
+        val s = n.socketFactory.createSocket()
+        s.connect(InetSocketAddress(host, PUERTO), 3000)
+        s.tcpNoDelay = true
+        sock = s
+        return s
+    }
+
+    private fun cerrarSocket() { try { sock?.close() } catch (_: Exception) { }; sock = null }
+
+    /** Manda una orden y espera su línea de respuesta (la que empieza por "orden:"). */
+    private fun orden(cmd: String, esperaMs: Long): String? {
+        for (intento in 0..1) {
+            try {
+                val s = abrir()
+                val inp = s.getInputStream()
+                // descartar restos de respuestas anteriores
+                while (inp.available() > 0) {
+                    val b = ByteArray(inp.available()); val n = inp.read(b)
+                    if (n > 0) log("resto: " + String(b, 0, n, Charsets.ISO_8859_1).trim().replace("\r", " | "))
+                }
+                s.getOutputStream().apply { write((cmd + "\r").toByteArray(Charsets.ISO_8859_1)); flush() }
+                val fin = System.currentTimeMillis() + esperaMs
+                val sb = StringBuilder(); val buf = ByteArray(2048)
+                while (System.currentTimeMillis() < fin) {
+                    s.soTimeout = maxOf(50L, fin - System.currentTimeMillis()).toInt()
+                    val n = try { inp.read(buf) } catch (_: SocketTimeoutException) { break }
+                    if (n < 0) throw java.io.IOException("conexión cerrada por el DISTO")
+                    sb.append(String(buf, 0, n, Charsets.ISO_8859_1))
+                    // líneas completas
+                    val completas = sb.split('\r', '\n').dropLast(1).map { it.trim() }.filter { it.isNotEmpty() }
+                    val mia = completas.firstOrNull { it.startsWith("$cmd:") }
+                    if (mia != null) { log("$cmd -> $mia"); return mia }
+                }
+                log("$cmd -> (sin respuesta) ${sb.toString().trim()}")
+                return null
+            } catch (e: java.io.IOException) {
+                cerrarSocket()
+                if (intento == 1) throw e
+                log("reconectando…")
             }
         }
+        return null
     }
 
-    /** Números de la respuesta de "mp": como en el script, valores 1..5 separados por espacios, con 3 letras delante. */
-    private fun valoresMp(r: String): DoubleArray? {
-        val partes = r.trim().split(Regex("\\s+"))
-        fun num(p: String) = (if (p.length > 3) p.substring(3) else p).replace(',', '.').toDoubleOrNull()
-        if (partes.size >= 6) {
-            val v = partes.subList(1, 6).map { num(it) }
-            if (v.all { it != null }) return v.map { it!! }.toDoubleArray()
-        }
-        val todos = partes.mapNotNull { num(it) }
-        return if (todos.size >= 5) todos.take(5).toDoubleArray() else null
+    /** "mp: 21:3.02 22:1.60 31:5.03" -> {21=3.02, 22=1.60, 31=5.03} */
+    private fun claves(r: String): Map<String, Double> =
+        Regex("(\\d+):([-+0-9.eE]+)").findAll(r).associate { it.groupValues[1] to (it.groupValues[2].toDoubleOrNull() ?: Double.NaN) }
+
+    private fun textoError(codigo: String): String = when (codigo) {
+        "203" -> "orden no válida"
+        "204" -> "error de cálculo"
+        "240" -> "error de transmisión"
+        "252" -> "temperatura demasiado alta"
+        "253" -> "temperatura demasiado baja"
+        "255" -> "señal de retorno débil (superficie lejana u oscura)"
+        "256" -> "señal de retorno demasiado fuerte (superficie muy reflectante)"
+        "257" -> "demasiada luz de fondo"
+        "258" -> "fuera del rango de medida"
+        "260" -> "haz láser interrumpido"
+        else -> "error E$codigo"
     }
 
-    /** Convierte la respuesta de "mp" en un punto y lo manda a la web. */
-    private fun emitirPunto(r: String): Boolean {
-        val v = valoresMp(r) ?: run { log("respuesta mp no reconocida"); return false }
-        val hz = (v[0] + v[2]) / 2.0
-        val vz = (v[1] + v[3]) / 2.0          // ángulo vertical desde el cénit
-        val dist = v[4]                         // metros
-        if (!(dist > 0)) { log("sin distancia en mp"); return false }
-        ultimoMp = v
-        emitir(mapOf(
-            "t" to "p2p",
-            "mm" to Math.round(dist * 10000.0) / 10.0,
-            "hz" to Math.toDegrees(hz),
-            "v" to 90.0 - Math.toDegrees(vz),   // inclinación sobre la horizontal
-            "raw" to r.trim()
-        ))
-        return true
-    }
-
-    /** Dispara una medida desde el móvil y recoge el punto. */
+    /** Pide un punto P2P al DISTO (dispara el láser) y lo manda a la web. */
     fun medir() {
         if (!conectado) return
         hilo.execute {
             try {
-                val r = sesion(listOf("gb" to 1500, "get8" to 6000, "gb" to 1500, "get8" to 6000, "mi" to 1500, "mp" to 2000))
-                emitirPunto(r.last())
+                emitir(mapOf("t" to "log", "m" to "[wifi] midiendo…"))
+                val r = orden("mp", 20000)
+                if (r == null) { emitir(mapOf("t" to "error", "m" to "El DISTO no ha devuelto la medida")); return@execute }
+                Regex("@E(\\d+)").find(r)?.let { emitir(mapOf("t" to "error", "m" to "DISTO: " + textoError(it.groupValues[1]))); return@execute }
+                val k = claves(r)
+                val hz = k["21"]; val vz = k["22"]; val dist = k["31"]
+                if (hz == null || vz == null || dist == null || !(dist > 0)) { emitir(mapOf("t" to "error", "m" to "Respuesta del DISTO no reconocida: $r")); return@execute }
+                emitir(mapOf(
+                    "t" to "p2p",
+                    "mm" to Math.round(dist * 10000.0) / 10.0,
+                    "hz" to Math.toDegrees(hz),
+                    "v" to 90.0 - Math.toDegrees(vz),   // inclinación sobre la horizontal
+                    "raw" to r
+                ))
             } catch (e: Exception) {
                 emitir(mapOf("t" to "error", "m" to "Error al medir por WiFi: ${e.message}"))
             }
         }
     }
 
-    /** Pregunta "mp" cada segundo; si cambia, es que se ha medido con el botón del DISTO. */
-    fun escuchar(si: Boolean) {
-        if (!si) { escuchando.set(false); log("escucha parada"); return }
-        if (!conectado || !escuchando.compareAndSet(false, true)) return
-        log("escuchando el botón del DISTO")
-        Thread {
-            var errores = 0
-            while (escuchando.get() && conectado) {
-                try {
-                    val r = sesion(listOf("mp" to 1500)).first()
-                    val v = valoresMp(r)
-                    val previo = ultimoMp
-                    if (v != null && previo != null && (0 until 5).any { Math.abs(v[it] - previo[it]) > 1e-6 }) emitirPunto(r)
-                    else if (v != null && previo == null) ultimoMp = v   // primera lectura: solo referencia
-                    errores = 0
-                } catch (e: Exception) {
-                    if (++errores >= 5) { emitir(mapOf("t" to "error", "m" to "Escucha detenida: ${e.message}")); escuchando.set(false) }
-                }
-                Thread.sleep(1000)
-            }
-        }.start()
-    }
+    /** (Se quitó la escucha: "mp" dispara el láser, así que no se puede preguntar cada segundo.) */
+    fun escuchar(si: Boolean) { if (si) log("la escucha no está disponible en este DISTO: usa Medir o el botón de volumen") }
 
-    /** Consola de pruebas: manda un comando cualquiera y muestra la respuesta en el registro. */
+    /** Consola de pruebas: manda una orden cualquiera y muestra la respuesta en el registro. */
     fun comando(cmd: String) {
         hilo.execute {
-            try { sesion(listOf(cmd to 4000)) } catch (e: Exception) { log("error: ${e.message}") }
+            try { orden(cmd, if (cmd.startsWith("m")) 20000 else 4000) } catch (e: Exception) { log("error: ${e.message}") }
         }
     }
 }
